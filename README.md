@@ -1,4 +1,10 @@
-# Paragraph Callouts Plus (English)
+# Paragraph Callouts Plus
+
+> ⚠️ **Written entirely by Claude or another AI model** (Claude is Anthropic's AI assistant). No human has reviewed the code line by line. Use at your own risk.
+> ⚠️ **Написано полностью Клодом или другой ИИ-моделью** (Клод — ИИ-ассистент Anthropic). Построчной проверки кода человеком не было. Используйте на свой риск.
+
+<details>
+<summary><b>🇬🇧 English</b></summary>
 
 ![s](screenshot.png)
 
@@ -55,7 +61,12 @@
 
 MIT
 
-# Paragraph Callouts Plus (Russian/Русский)
+</details>
+
+<details>
+<summary><b>🇷🇺 Русский</b></summary>
+
+![s](screenshot.png)
 
 **Плагин для [Obsidian](https://obsidian.md)** — стилизация абзацев как выносок (callouts) по символу-префиксу в начале строки.
 
@@ -109,3 +120,5 @@ MIT
 ## Лицензия
 
 MIT
+
+</details>
