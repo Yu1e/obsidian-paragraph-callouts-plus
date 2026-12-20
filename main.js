@@ -80,6 +80,12 @@ var LANG = {
     title: "Paragraph Callouts Plus",
     langLabel: "Interface language",
     langDesc: "Switch between English and Russian",
+    folderScopeMode: "Folder scope",
+    folderScopeExclude: "Exclude listed folders",
+    folderScopeInclude: "Only in listed folders",
+    scopeFolders: "Folders",
+    scopeFoldersDesc: "Vault-relative folder paths, one per line, including subfolders. An empty list excludes nothing in exclusion mode, and includes nothing in inclusion mode.",
+    scopeFoldersPlaceholder: "Materials",
     addRule: "Add new rule",
     addRuleBtn: "＋ Add rule",
     general: "General",
@@ -167,6 +173,12 @@ var LANG = {
     title: "Paragraph Callouts Plus",
     langLabel: "Язык интерфейса",
     langDesc: "Переключение между английским и русским",
+    folderScopeMode: "Область действия",
+    folderScopeExclude: "Исключить перечисленные",
+    folderScopeInclude: "Только в перечисленных",
+    scopeFolders: "Каталоги",
+    scopeFoldersDesc: "Пути каталогов от корня хранилища, по одному на строке. Включая подкаталоги. Пустой список в режиме исключения — все заметки, в режиме включения — ни одной.",
+    scopeFoldersPlaceholder: "Материалы",
     addRule: "Добавить новое правило",
     addRuleBtn: "＋ Добавить правило",
     general: "Общее",
@@ -716,8 +728,46 @@ function calloutRuleIdAt(doc, n, index) {
   return null;
 }
 
+/* Vault-relative, segment-boundary folder scope shared by all entry points. */
+function normalizeScopePath(value) {
+  if (typeof value !== "string") return null;
+  var path = value.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!path) return null;
+  var parts = path.split("/");
+  if (parts.some(function (part) { return !part || part === "." || part === ".."; })) return null;
+  return parts.join("/");
+}
+function scopeIsUnrestricted(mode, folders) {
+  return mode === "exclude" && Array.isArray(folders) && folders.length === 0;
+}
+function folderScopeAllows(mode, folders, filePath) {
+  if (scopeIsUnrestricted(mode, folders)) return true;
+  if ((mode !== "exclude" && mode !== "include") || !Array.isArray(folders)) return false;
+  var path = normalizeScopePath(filePath);
+  if (!path) return false;
+  var normalized = folders.map(normalizeScopePath);
+  if (normalized.some(function (folder) { return folder === null; })) return false;
+  var matches = normalized.some(function (folder) {
+    return path.startsWith(folder + "/");
+  });
+  return mode === "include" ? matches : !matches;
+}
+function editorFilePath(editorState) {
+  try {
+    /* Obsidian public StateField gives this editor's file, not the
+       currently active pane. An absent file in a restricted vault fails closed. */
+    var info = obsidian.editorInfoField && editorState && editorState.field(obsidian.editorInfoField, false);
+    if ((!info || !info.file) && obsidian.editorViewField && editorState) {
+      info = editorState.field(obsidian.editorViewField, false);
+    }
+    return info && info.file && typeof info.file.path === "string" ? info.file.path : null;
+  } catch (e) { return null; }
+}
+
 var DEFAULT_SETTINGS = {
   lang: "en",
+  folderScopeMode: "exclude",
+  scopeFolders: [],
   rules: [
     Object.assign(newRule(), {
       name: "Default callout",
@@ -772,22 +822,44 @@ class ParagraphCalloutsPlugin extends obsidian.Plugin {
   async onload() {
     this.cmExtensions = [];
     this.styleEl = null;
+    this.scopeRefreshTimer = null;
+    this.scopeRefreshReading = false;
     await this.loadSettings();
     this.registerEditorExtension(this.cmExtensions);
     this.rebuildCM();
     this.registerMarkdownPostProcessor(this.postProcess.bind(this));
     this.injectCSS();
     this.addSettingTab(new CalloutsSettingTab(this.app, this));
+    /* Re-evaluate the exact editor path when a note opens or a note/folder
+       is renamed, including moves across the allowed-folder boundary. */
+    this.registerEvent(this.app.workspace.on("file-open", () => this.scheduleScopeRefresh(true)));
+    this.registerEvent(this.app.vault.on("rename", () => this.scheduleScopeRefresh(true)));
   }
 
   onunload() {
+    if (this.scopeRefreshTimer !== null) clearTimeout(this.scopeRefreshTimer);
+    this.scopeRefreshTimer = null;
     if (this.styleEl) { this.styleEl.remove(); this.styleEl = null; }
   }
 
   async loadSettings() {
     var raw = await this.loadData();
-    this.settings = { lang: "en", rules: [] };
+    this.settings = { lang: "en", rules: [], folderScopeMode: "exclude", scopeFolders: [] };
     if (raw) {
+      /* A saved v2 scope supersedes the older allowlist. Prior settings with
+         no restriction migrate to exclusion mode with no excluded folders. */
+      if (Object.prototype.hasOwnProperty.call(raw, "folderScopeMode") ||
+          Object.prototype.hasOwnProperty.call(raw, "scopeFolders")) {
+        this.settings.folderScopeMode = raw.folderScopeMode;
+        this.settings.scopeFolders = Array.isArray(raw.scopeFolders)
+          ? raw.scopeFolders.slice() : [null];
+      } else if (Object.prototype.hasOwnProperty.call(raw, "allowedFolders")) {
+        var old = Array.isArray(raw.allowedFolders) ? raw.allowedFolders : [null];
+        if (old.length > 0) {
+          this.settings.folderScopeMode = "include";
+          this.settings.scopeFolders = old.slice();
+        }
+      }
       if (raw.lang) this.settings.lang = raw.lang;
       if (Array.isArray(raw.rules)) {
         var template = newRule();
@@ -843,6 +915,42 @@ class ParagraphCalloutsPlugin extends obsidian.Plugin {
     await this.saveData(this.settings);
     this.injectCSS();
     this.rebuildCM();
+  }
+
+  isPathAllowed(path) {
+    return folderScopeAllows(this.settings.folderScopeMode, this.settings.scopeFolders, path);
+  }
+
+  isEditorAllowed(editorState) {
+    /* Avoid relying on the state field at all when there is no restriction. */
+    if (scopeIsUnrestricted(this.settings.folderScopeMode, this.settings.scopeFolders)) return true;
+    return this.isPathAllowed(editorFilePath(editorState));
+  }
+
+  refreshScopeReadingViews() {
+    if (typeof this.app.workspace.getLeavesOfType !== "function") return;
+    this.app.workspace.getLeavesOfType("markdown").forEach(function (leaf) {
+      var md = leaf.view;
+      if (md && md.getMode && md.getMode() === "preview" &&
+          md.previewMode && typeof md.previewMode.rerender === "function") {
+        md.previewMode.rerender(true);
+      }
+    });
+  }
+
+  scheduleScopeRefresh(refreshReading) {
+    if (scopeIsUnrestricted(this.settings.folderScopeMode, this.settings.scopeFolders)) return;
+    this.scopeRefreshReading = this.scopeRefreshReading || refreshReading;
+    if (this.scopeRefreshTimer !== null) return;
+    /* File info can be updated after file-open. Reconfigure all editor panes
+       on the next event-loop turn, not just the focused one. */
+    this.scopeRefreshTimer = setTimeout(() => {
+      this.scopeRefreshTimer = null;
+      var shouldRerender = this.scopeRefreshReading;
+      this.scopeRefreshReading = false;
+      this.rebuildCM();
+      if (shouldRerender) this.refreshScopeReadingViews();
+    }, 0);
   }
 
   /** Helper: get localized string */
@@ -960,6 +1068,24 @@ class ParagraphCalloutsPlugin extends obsidian.Plugin {
         + (fit ? "width:auto!important;" : "")
         + "}\n";
 
+      /* Ширина по тексту в редакторе: фон и рамку рисует слой под текстом
+         (buildBoxLayer), строки остаются прозрачными во всю ширину. Рамка
+         строки сохраняет толщину, чтобы геометрия совпала с прямоугольником. */
+      if (fit) {
+        css += ".markdown-source-view.mod-cm6 .cm-editor.pc-box-layer .cm-line" + C + "{"
+          + "background:none!important;"
+          + "border-color:transparent!important;"
+          + "box-shadow:none!important;"
+          + "width:auto!important;"
+          + "}\n";
+        css += ".pc-box-" + r.id + "{"
+          + backgroundCSS
+          + borderCSS
+          + "border-radius:" + r.borderRadius + "px;"
+          + "box-sizing:border-box;"
+          + "}\n";
+      }
+
       /* ── Режим чтения ──
          Темы задают абзацу отступы селектором вида `.markdown-rendered p`,
          он сильнее одиночного класса. Перебиваем так же адресно, как в
@@ -1003,7 +1129,117 @@ class ParagraphCalloutsPlugin extends obsidian.Plugin {
     this.cmExtensions.push(this.buildHardBreakKeymap());
     this.cmExtensions.push(this.buildViewPlugin());
     this.cmExtensions.push(this.buildRunInViewPlugin());
+    var boxLayer = this.buildBoxLayer();
+    if (boxLayer) this.cmExtensions.push(boxLayer);
     this.app.workspace.updateOptions();
+  }
+
+  /* Фон выноски «по тексту» в редакторе.
+
+     В редакторе каждая строка выноски — отдельный элемент .cm-line, и CSS
+     не умеет выровнять несколько строк по самой длинной. Поэтому фон и
+     рамку рисует отдельный слой под текстом (как слой выделения в
+     CodeMirror): для каждой серии строк одного правила — один прямоугольник
+     от верха первой строки до низа последней, шириной по самой длинной
+     строке. Сами строки при этом остаются во всю ширину и прозрачными:
+     их отступы и рамка держат геометрию, а рисует слой.
+
+     Слой только читает раскладку строк и ничего в ней не меняет, поэтому
+     замер не влияет сам на себя. Если версия CodeMirror слоёв не знает,
+     остаётся прежнее поведение. */
+  buildBoxLayer() {
+    if (typeof view.layer !== "function" || !view.EditorView || !view.EditorView.editorAttributes) return null;
+    var plugin = this;
+
+    function BoxMarker(cls, left, top, width, height) {
+      this.cls = cls; this.left = left; this.top = top; this.width = width; this.height = height;
+    }
+    BoxMarker.prototype.draw = function () {
+      var el = document.createElement("div");
+      el.className = "paragraph-callout-box " + this.cls;
+      this.adjust(el);
+      return el;
+    };
+    BoxMarker.prototype.adjust = function (el) {
+      el.style.left = this.left + "px";
+      el.style.top = this.top + "px";
+      el.style.width = this.width + "px";
+      el.style.height = this.height + "px";
+    };
+    BoxMarker.prototype.update = function (el, prev) {
+      if (prev.cls !== this.cls) return false;
+      this.adjust(el);
+      return true;
+    };
+    BoxMarker.prototype.eq = function (o) {
+      return o.cls === this.cls && o.left === this.left && o.top === this.top
+        && o.width === this.width && o.height === this.height;
+    };
+
+    /* Правый край текста строки, включая её правый отступ и рамку. */
+    function lineRight(line, lineRect) {
+      var range = document.createRange();
+      range.selectNodeContents(line);
+      var rects = range.getClientRects();
+      var right = -Infinity;
+      for (var i = 0; i < rects.length; i++) {
+        if (rects[i].width > 0 && rects[i].right > right) right = rects[i].right;
+      }
+      var cs = getComputedStyle(line);
+      if (right === -Infinity) right = lineRect.left + (parseFloat(cs.paddingLeft) || 0);
+      right += (parseFloat(cs.paddingRight) || 0) + (parseFloat(cs.borderRightWidth) || 0);
+      return Math.min(right, lineRect.right);
+    }
+
+    function markers(ev) {
+      if (!plugin.isEditorAllowed(ev.state)) return [];
+      var fitIds = {};
+      var rules = plugin.settings.rules || [];
+      for (var r = 0; r < rules.length; r++) {
+        if (rules[r].fitWidth !== false) fitIds["paragraph-callout-" + rules[r].id] = true;
+      }
+      var out = [];
+      var sr = ev.scrollDOM.getBoundingClientRect();
+      var sx = ev.scaleX || 1, sy = ev.scaleY || 1;
+      var baseL = sr.left - ev.scrollDOM.scrollLeft * sx;
+      var baseT = sr.top - ev.scrollDOM.scrollTop * sy;
+
+      var el = ev.contentDOM.firstElementChild;
+      while (el) {
+        var cls = null;
+        if (el.classList && el.classList.contains("cm-line")) {
+          for (var c = 0; c < el.classList.length; c++) {
+            if (fitIds[el.classList[c]]) { cls = el.classList[c]; break; }
+          }
+        }
+        if (!cls) { el = el.nextElementSibling; continue; }
+
+        var first = el.getBoundingClientRect();
+        var left = first.left, top = first.top, bottom = first.bottom;
+        var right = lineRight(el, first);
+        var next = el.nextElementSibling;
+        while (next && next.classList && next.classList.contains("cm-line") && next.classList.contains(cls)) {
+          var nr = next.getBoundingClientRect();
+          bottom = nr.bottom;
+          right = Math.max(right, lineRight(next, nr));
+          next = next.nextElementSibling;
+        }
+        out.push(new BoxMarker(cls.replace("paragraph-callout-", "pc-box-"),
+          (left - baseL) / sx, (top - baseT) / sy, (right - left) / sx, (bottom - top) / sy));
+        el = next;
+      }
+      return out;
+    }
+
+    return [
+      view.EditorView.editorAttributes.of({ class: "pc-box-layer" }),
+      view.layer({
+        above: false,
+        class: "pc-box-layer-draw",
+        markers: markers,
+        update: function () { return true; }
+      })
+    ];
   }
 
   /* Shift+Enter внутри абзаца-выноски.
@@ -1025,6 +1261,7 @@ class ParagraphCalloutsPlugin extends obsidian.Plugin {
       key: "Shift-Enter",
       run: function (ev) {
         var st = ev.state;
+        if (!plugin.isEditorAllowed(st)) return false;
         var sel = st.selection.main;
         if (!sel.empty) return false;
         if (offFlagsFromDoc(st.doc).callout) return false;
@@ -1070,11 +1307,14 @@ class ParagraphCalloutsPlugin extends obsidian.Plugin {
       class {
         constructor(ev) { this.decorations = this.build(ev); }
         update(upd) {
-          if (upd.docChanged || upd.viewportChanged || upd.selectionSet)
+          if (upd.docChanged || upd.viewportChanged || upd.selectionSet ||
+              this.scopeAllowed !== plugin.isEditorAllowed(upd.state))
             this.decorations = this.build(upd.view);
         }
         build(ev) {
           var builder = new state.RangeSetBuilder();
+          this.scopeAllowed = plugin.isEditorAllowed(ev.state);
+          if (!this.scopeAllowed) return builder.finish();
           var doc = ev.state.doc;
           if (offFlagsFromDoc(doc).callout) return builder.finish();
           var index = buildPrefixIndex(plugin.settings.rules);
@@ -1194,11 +1434,14 @@ class ParagraphCalloutsPlugin extends obsidian.Plugin {
       class {
         constructor(ev) { this.decorations = this.build(ev); }
         update(upd) {
-          if (upd.docChanged || upd.viewportChanged)
+          if (upd.docChanged || upd.viewportChanged ||
+              this.scopeAllowed !== plugin.isEditorAllowed(upd.state))
             this.decorations = this.build(upd.view);
         }
         build(ev) {
           var builder = new state.RangeSetBuilder();
+          this.scopeAllowed = plugin.isEditorAllowed(ev.state);
+          if (!this.scopeAllowed) return builder.finish();
           var index = plugin.runInIndex || [];
           if (index.length === 0) return builder.finish();
 
@@ -1248,6 +1491,7 @@ class ParagraphCalloutsPlugin extends obsidian.Plugin {
   /* ── Reading view ── */
 
   postProcess(el, ctx) {
+    if (!this.isPathAllowed(ctx && ctx.sourcePath)) return;
     var fm = ctx && ctx.frontmatter;
     if (!fm && ctx && ctx.sourcePath) {
       var f = this.app.vault.getAbstractFileByPath(ctx.sourcePath);
@@ -1391,6 +1635,36 @@ class CalloutsSettingTab extends obsidian.PluginSettingTab {
             self.plugin.settings.lang = v;
             await self.plugin.saveSettings();
             self.display();
+          });
+      });
+
+    new obsidian.Setting(containerEl)
+      .setName(this.t("folderScopeMode"))
+      .addDropdown(function (d) {
+        d.addOptions({
+          exclude: self.t("folderScopeExclude"),
+          include: self.t("folderScopeInclude"),
+        })
+          .setValue(self.plugin.settings.folderScopeMode)
+          .onChange(async function (v) {
+            self.plugin.settings.folderScopeMode = v;
+            await self.plugin.saveSettings();
+            self.plugin.refreshScopeReadingViews();
+          });
+      });
+
+    new obsidian.Setting(containerEl)
+      .setName(this.t("scopeFolders"))
+      .setDesc(this.t("scopeFoldersDesc"))
+      .addTextArea(function (t) {
+        t.setPlaceholder(self.t("scopeFoldersPlaceholder"))
+          .setValue((self.plugin.settings.scopeFolders || []).join("\n"))
+          .onChange(async function (v) {
+            self.plugin.settings.scopeFolders = v.split(/\r?\n/).map(function (line) {
+              return line.trim();
+            }).filter(Boolean);
+            await self.plugin.saveSettings();
+            self.plugin.refreshScopeReadingViews();
           });
       });
 
